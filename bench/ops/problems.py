@@ -24,6 +24,7 @@ from bench.ops.base import (
     kv_is_fp8,
     token_slots,
 )
+from bench.ops.moe_mxfp4 import snap_mxfp4
 from bench.workloads import num_experts, qkv_out_dim
 
 
@@ -293,10 +294,12 @@ def build_moe(ctx: Ctx, seed: int = 0) -> Problem:
     logits = torch.randn((t, e), generator=gen, device=ctx.device)
     w, ids = torch.softmax(logits, -1).topk(topk, dim=-1)
     w = w / w.sum(-1, keepdim=True)
+    # Expert weights sit on the MXFP4 grid so quantized backends (moe_mxfp4) see them losslessly
+    # and share this reference; bf16 kernels are unaffected.
     inputs = {
         "x": _randn((t, h), gen, ctx.device, ctx.dtype),
-        "w13": _randn((e, 2 * i, h), gen, ctx.device, ctx.dtype, 1.0 / math.sqrt(h)),
-        "w2": _randn((e, h, i), gen, ctx.device, ctx.dtype, 1.0 / math.sqrt(i)),
+        "w13": snap_mxfp4(_randn((e, 2 * i, h), gen, ctx.device, ctx.dtype, 1.0 / math.sqrt(h))),
+        "w2": snap_mxfp4(_randn((e, h, i), gen, ctx.device, ctx.dtype, 1.0 / math.sqrt(i))),
         "router_logits": logits,
         "topk_ids": ids.to(torch.int32),
         "topk_weights": w.float(),

@@ -9,7 +9,8 @@ models (bench/models)          ops (bench/ops)                 backends
   qwen3.8-flash-next-qsa         rmsnorm, rope, gemm_qkv,        flashmla_sm120, triton, trtllm,
   deepseek-v3 / v3.2-dsa / v4.1  gemm_o, mlp, moe                sdpa, torch_ref, torch,
   glm-4.5-air, glm-4-9b          decoder_layer (block level)     sgl_kernel, sglang_triton,
-  gpt-oss-20b/120b, gemma-2/3                                    flashinfer_cutlass
+  gpt-oss-20b/120b, gemma-2/3                                    flashinfer_cutlass,
+                                                                 flashinfer_mxfp4(_w4a8) [sm_90]
           │                              │                              │
           └──── workload grid: phase × batch × input_len × output_len ──┘
                                           │
@@ -38,6 +39,30 @@ python -m bench report traces/ [--baseline torch_ref | attn_decode=flashinfer]
 `--modes eager,cudagraph`, `--variant local,global`, `--moe-expert-cap 64` (fit big MoEs),
 `--block-layers N`, `--block-impl rmsnorm=flashinfer moe=sglang_triton`, `--no-cupti`,
 `--atol/--rtol/--matched-ratio`, `--model path/to/config.json` (any HF config).
+
+## H20 and FlashInfer MXFP4 MoE
+
+`configs/h20.yaml` is the full sm_90 matrix for H20 / H20-3e. `configs/h20_mxfp4_moe.yaml` focuses on
+the kernels behind SGLang's `--moe-runner-backend flashinfer_mxfp4` on Hopper
+(`ops/moe_mxfp4.py`, both `cutlass_fused_moe(use_w4_group_scaling=True)`):
+
+| backend | weights x activations | SGLang equivalent |
+|---|---|---|
+| `flashinfer_mxfp4` | MXFP4 x BF16 (W4A16) | default precision on sm_90 |
+| `flashinfer_mxfp4_w4a8` | MXFP4 x FP8 (Humming) | `--flashinfer-mxfp4-moe-precision fp8` |
+
+The `moe` problem's expert weights are rounded onto the MXFP4 grid, so every MoE backend shares one
+reference and the MXFP4 kernels quantize losslessly. Weight prep follows SGLang's
+`_process_weights_for_sm90_cutlass`: `[up; gate]` halves, hidden / intermediate padded to 128
+(gpt-oss 2880 -> 2944; the input pad and output slice are timed), then the SM90 interleave.
+In the decoder layer, use `--block-impl moe=flashinfer_mxfp4`. The e2e section runs gpt-oss with
+`flashinfer_mxfp4` (bf16 / fp8), `triton` and `marlin` MoE runners.
+
+```bash
+python -m bench run --config bench/configs/h20_mxfp4_moe.yaml
+python -m bench run --model gpt-oss-120b --op moe --backend torch_ref,flashinfer_mxfp4,flashinfer_mxfp4_w4a8,sglang_triton --grid decode
+python -m bench e2e --config bench/configs/h20_mxfp4_moe.yaml
+```
 
 ## Workload dimensions
 
@@ -104,3 +129,5 @@ machine's `traces/*.jsonl` into one directory and run `bench report` on it.
 The sizes for DSV4-flash and QSA (layer counts and MoE dimensions) are placeholders. Two pieces are
 written but have not been checked on a GPU: the flash_mla_sm120 FP8 page packing and the
 cutlass MoE weight order. The correctness gate will report INCORRECT if either is wrong.
+The MXFP4 MoE adapters have only been checked on CPU so far (quantizer vs FlashInfer's reference
+dequant). The W4A8 tolerance (`atol 5e-2, rtol 1e-1, 99%`) is an estimate and should be tuned on H20.

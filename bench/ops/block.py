@@ -21,6 +21,7 @@ import torch.nn.functional as F
 
 from bench.ops import dense
 from bench.ops.base import Ctx, OpAdapter, Problem, Runner, module_available, slots_for_positions
+from bench.ops.moe_mxfp4 import Sm90Mxfp4Moe
 from bench.ops.problems import build_attention, rope_cos_sin_cache
 from bench.workloads import num_experts
 
@@ -40,11 +41,15 @@ SUB_IMPLS: Dict[str, Dict[str, Callable]] = {
         "sglang_triton": dense.moe_sglang_triton,
         "flashinfer_cutlass": None,  # needs swapped weights; wired below
         "torch": dense.moe_torch_loop,
+        # Never auto-picked (after "torch"); select with --block-impl moe=flashinfer_mxfp4.
+        "flashinfer_mxfp4": None,
+        "flashinfer_mxfp4_w4a8": None,
     },
 }
 
 _REQUIRES = {"flashinfer": "flashinfer", "sgl_kernel": "sgl_kernel", "sglang_triton": "triton",
              "flashinfer_cutlass": "flashinfer"}
+_MXFP4_PRECISION = {"flashinfer_mxfp4": "bf16", "flashinfer_mxfp4_w4a8": "fp8"}
 
 
 def pick_impls(device: torch.device, overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -148,6 +153,9 @@ def build_block(
 
             def moe_fn(x, ids, wts, logits):
                 return dense.moe_flashinfer_cutlass(x, w31, w["w2"], ids, wts)
+
+        elif impls["moe"] in _MXFP4_PRECISION:
+            moe_fn = Sm90Mxfp4Moe(w["w13"], w["w2"], _MXFP4_PRECISION[impls["moe"]])
 
         else:
             base = SUB_IMPLS["moe"][impls["moe"]]

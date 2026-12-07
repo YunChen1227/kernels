@@ -1,0 +1,47 @@
+# FlashInfer MXFP4 MoE (SGLang `--moe-runner-backend flashinfer_mxfp4`) on H20 / sm_90.
+#   flashinfer_mxfp4       W4A16: MXFP4 weights x BF16 activations (SGLang default on sm_90)
+#   flashinfer_mxfp4_w4a8  Humming W4A8: MXFP4 x FP8 activations (--flashinfer-mxfp4-moe-precision fp8)
+# against the BF16 kernels on the same (MXFP4-representable) weights.
+#   python -m bench run --config bench/configs/h20_mxfp4_moe.yaml
+#   python -m bench e2e --config bench/configs/h20_mxfp4_moe.yaml
+#   python -m bench report traces/
+run:
+  models: [gpt-oss-20b, gpt-oss-120b, qwen3-30b-a3b, glm-4.5-air, deepseek-v3]
+  ops: [moe, decoder_layer]
+  backends: [torch_ref, sglang_triton, flashinfer_cutlass, flashinfer_mxfp4, flashinfer_mxfp4_w4a8,
+             flashinfer, fa3]
+  modes: [eager, cudagraph]
+  grid: full
+  grid_overrides:
+    batch_sizes: [1, 4, 16, 64, 256]
+    input_lens: [1024, 4096]
+    output_lens: [1024]
+    decode_kv_points: end
+  moe_expert_cap: 64
+  block_layers: 1
+  # decoder_layer runs the attention backends above around the W4A16 MXFP4 MoE.
+  block_impl: {rmsnorm: flashinfer, rope: flashinfer, act: flashinfer, moe: flashinfer_mxfp4}
+  timing: {warmup: 10, iters: 50, trials: 3}
+  tag: h20_mxfp4
+
+# gpt-oss ships MXFP4 experts, so sglang runs the real quantized MoE; each entry pins one
+# MoE runner. Dummy weights make random E8M0 scales (garbage outputs, valid timings).
+e2e:
+  batch_sizes: [1, 8, 32, 128]
+  input_lens: [1024, 4096]
+  output_lens: [256]
+  modes: [eager, cudagraph]
+  dummy_weights: true
+  models:
+    - {name: gpt-oss-120b.fi_mxfp4, model_path: openai/gpt-oss-120b, tp: 1, attention_backends: [triton, fa3],
+       extra_args: ["--moe-runner-backend", "flashinfer_mxfp4"]}
+    - {name: gpt-oss-120b.fi_mxfp4_fp8, model_path: openai/gpt-oss-120b, tp: 1, attention_backends: [triton, fa3],
+       extra_args: ["--moe-runner-backend", "flashinfer_mxfp4", "--flashinfer-mxfp4-moe-precision", "fp8"]}
+    - {name: gpt-oss-120b.triton, model_path: openai/gpt-oss-120b, tp: 1, attention_backends: [triton, fa3],
+       extra_args: ["--moe-runner-backend", "triton"]}
+    - {name: gpt-oss-120b.marlin, model_path: openai/gpt-oss-120b, tp: 1, attention_backends: [triton, fa3],
+       extra_args: ["--moe-runner-backend", "marlin"]}
+    - {name: gpt-oss-20b.fi_mxfp4, model_path: openai/gpt-oss-20b, tp: 1, attention_backends: [triton, fa3],
+       extra_args: ["--moe-runner-backend", "flashinfer_mxfp4"]}
+    - {name: gpt-oss-20b.triton, model_path: openai/gpt-oss-20b, tp: 1, attention_backends: [triton, fa3],
+       extra_args: ["--moe-runner-backend", "triton"]}
