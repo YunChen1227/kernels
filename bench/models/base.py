@@ -16,6 +16,8 @@ class AttnVariant:
     ``q_pos - k_pos < window``), ``None`` = full causal.
     ``sparse_topk``: decode attends to only this many selected tokens
     (DSA/DSV4/QSA style); the selection is modelled as random sorted indices.
+    ``sparse_block``: QSA compress ratio. Selection is then ``sparse_topk // sparse_block``
+    whole blocks plus the open block's causal tail (``qsa_selected_tokens`` in vLLM).
     """
 
     name: str
@@ -24,6 +26,7 @@ class AttnVariant:
     sink: bool = False
     softcap: Optional[float] = None
     sparse_topk: Optional[int] = None
+    sparse_block: Optional[int] = None
 
     @property
     def features(self) -> Tuple[str, ...]:
@@ -45,6 +48,19 @@ class MoESpec:
     topk: int
     intermediate_size: int
     num_shared_experts: int = 0
+    shared_intermediate_size: int = 0  # per shared expert; 0 = intermediate_size
+
+
+@dataclass(frozen=True)
+class LinearAttnSpec:
+    """Gated DeltaNet layers (Qwen3-Next / Qwen4): q/k share ``num_k_heads``, v has ``num_v_heads``."""
+
+    num_layers: int
+    num_k_heads: int
+    num_v_heads: int
+    head_k_dim: int = 128
+    head_v_dim: int = 128
+    conv_kernel: int = 4
 
 
 @dataclass(frozen=True)
@@ -67,6 +83,7 @@ class ModelSpec:
     qk_norm: bool = False
     intermediate_size: int = 0
     moe: Optional[MoESpec] = None
+    linear_attn: Optional[LinearAttnSpec] = None
     variants: Tuple[AttnVariant, ...] = ()
     vocab_size: int = 0
     notes: str = ""
@@ -114,6 +131,8 @@ class ModelSpec:
     def ops(self) -> List[str]:
         out = ["attn_decode", "attn_prefill", "rmsnorm", "rope", "gemm_qkv", "gemm_o"]
         out += ["moe"] if self.moe else ["mlp"]
+        if self.linear_attn:
+            out.append("gdn")
         return out
 
     def block_ops(self) -> List[str]:
@@ -150,11 +169,13 @@ def from_hf_config(path: str, name: Optional[str] = None) -> ModelSpec:
     moe = None
     n_exp = cfg.get("n_routed_experts") or cfg.get("num_experts") or cfg.get("num_local_experts")
     if n_exp:
+        shared_i = cfg.get("shared_expert_intermediate_size") or 0
         moe = MoESpec(
             num_experts=n_exp,
             topk=cfg.get("num_experts_per_tok") or cfg.get("num_experts_per_token") or 8,
             intermediate_size=cfg.get("moe_intermediate_size") or cfg.get("intermediate_size"),
-            num_shared_experts=cfg.get("n_shared_experts") or 0,
+            num_shared_experts=cfg.get("n_shared_experts") or (1 if shared_i else 0),
+            shared_intermediate_size=shared_i,
         )
     common = dict(
         name=name or cfg.get("_name_or_path") or p.parent.name,
@@ -181,22 +202,45 @@ def from_hf_config(path: str, name: Optional[str] = None) -> ModelSpec:
     variants: Tuple[AttnVariant, ...] = ()
     window = cfg.get("sliding_window")
     layer_types = cfg.get("layer_types")
-    if window and layer_types:
+    linear = None
+    if layer_types and "linear_attention" in layer_types:
+        n_full = sum(1 for t in layer_types if t == "full_attention")
+        linear = LinearAttnSpec(
+            num_layers=len(layer_types) - n_full,
+            num_k_heads=cfg["linear_num_key_heads"],
+            num_v_heads=cfg["linear_num_value_heads"],
+            head_k_dim=cfg.get("linear_key_head_dim", 128),
+            head_v_dim=cfg.get("linear_value_head_dim", 128),
+            conv_kernel=cfg.get("linear_conv_kernel_dim", 4),
+        )
+        if cfg.get("indexer_budget"):
+            ratio = cfg.get("indexer_compress_ratio", 1)
+            variants = (AttnVariant("qsa_sparse", n_full,
+                                    sparse_topk=cfg["indexer_budget"] + ratio - 1,
+                                    sparse_block=ratio),)
+        else:
+            variants = (AttnVariant("full", n_full),)
+    elif window and layer_types:
         n_local = sum(1 for t in layer_types if "sliding" in t)
         variants = (
             AttnVariant("local", n_local, window=window),
             AttnVariant("global", layers - n_local),
         )
     rotary = None
-    if cfg.get("partial_rotary_factor"):
-        rotary = int(head_dim * cfg["partial_rotary_factor"])
+    prf = cfg.get("partial_rotary_factor") or (cfg.get("rope_parameters") or {}).get(
+        "partial_rotary_factor")
+    if prf:
+        rotary = int(head_dim * prf)
+    model_type = cfg.get("model_type", "")
     return ModelSpec(
         attn_type="gqa",
         num_kv_heads=cfg.get("num_key_value_heads", heads),
         head_dim=head_dim,
         rotary_dim=rotary,
         qk_norm=bool(cfg.get("use_qk_norm"))
-        or cfg.get("model_type", "") in ("qwen3", "qwen3_moe", "gemma3_text", "gemma3"),
+        or model_type in ("qwen3", "qwen3_moe", "gemma3_text", "gemma3")
+        or model_type.startswith(("qwen3_next", "qwen4")),
+        linear_attn=linear,
         variants=variants,
         **common,
     )

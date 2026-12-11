@@ -58,6 +58,14 @@ def compute(p: Problem, latency_ms: float, weight_elem_bytes: Optional[float] = 
         touched = int(p.inputs["topk_ids"].unique().numel())
         flops = 2.0 * t * k * h * 3 * i
         nbytes = touched * 3 * h * i * (weight_elem_bytes or e) + t * 2 * h * e
+    elif op == "gdn":
+        m = p.meta
+        t = p.inputs["mixed_qkv"].shape[0]
+        state = m["batch"] * m["hv"] * m["dv"] * m["dk"] * 4
+        flops = 6.0 * t * m["hv"] * m["dv"] * m["dk"]
+        io = t * (p.inputs["mixed_qkv"].shape[1] + m["hv"] * m["dv"]) * e
+        # decode reads + writes the state; prefill starts from zeros and writes the final state.
+        nbytes = io + (2 if wl.phase == "decode" else 1) * state
     elif op in ("rmsnorm", "rope"):
         nbytes = 2.0 * sum(v.numel() * v.element_size() for k, v in p.inputs.items() if k in ("x", "k"))
     s = latency_ms * 1e-3

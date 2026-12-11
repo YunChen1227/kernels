@@ -30,6 +30,7 @@ ALL_OPS = (
     "gemm_o",
     "mlp",
     "moe",
+    "gdn",
     BLOCK_OP,
 )
 ATTN_LIKE = ("attn_decode", "attn_prefill", BLOCK_OP)
@@ -63,6 +64,8 @@ def ops_for(model: ModelSpec, requested: List[str]) -> List[str]:
         if op == "mlp" and model.moe is not None:
             continue
         if op == "rope" and model.rope_dim == 0:
+            continue
+        if op == "gdn" and model.linear_attn is None:
             continue
         out.append(op)
     return out
@@ -225,6 +228,8 @@ class Matrix:
         try:
             runner = a.prepare(p, False)
             with torch.no_grad():
+                if runner.reset is not None:
+                    runner.reset()
                 out = runner.fn()
             _sync(self.device)
         except Exception as e:
@@ -279,6 +284,8 @@ class Matrix:
         try:
             with torch.no_grad():
                 graph, static_out, info = capture_graph(runner.fn, self.cfg.timing, self.device)
+                if runner.reset is not None:
+                    runner.reset()
                 graph.replay()
             _sync(self.device)
         except GraphCaptureError as e:

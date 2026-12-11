@@ -106,7 +106,23 @@ def build_attention(ctx: Ctx, seed: int = 0) -> Problem:
         inputs["v_cache"] = cache((total_pages, ps, g.num_kv_heads, g.v_dim))
     if g.sink:
         inputs["sinks"] = _randn((g.num_q_heads,), gen, dev, torch.float32)
-    if g.sparse_topk is not None:
+    if g.sparse_topk is not None and g.sparse_block:
+        # QSA: min(block_topk, visible) whole blocks of the closed prefix, then the open tail.
+        cr = g.sparse_block
+        block_topk = g.sparse_topk // cr
+        sel, blocks = [], torch.full((B, block_topk), -1, dtype=torch.int32, device=dev)
+        for b, s in enumerate(seq_lens):
+            visible = s // cr
+            n = min(block_topk, visible)
+            blk = torch.randperm(visible, generator=gen, device=dev)[:n].sort().values
+            blocks[b, :n] = blk.to(torch.int32)
+            tok = (blk.view(-1, 1) * cr + torch.arange(cr, device=dev)).flatten()
+            sel.append(torch.cat([tok, torch.arange(visible * cr, s, device=dev)]).to(torch.int32))
+        if len({len(x) for x in sel}) != 1:
+            raise NotImplementedError("QSA block selection needs equal seq lens (varlen=false)")
+        inputs["sel_pos"] = torch.stack(sel)
+        inputs["qsa_blocks"] = blocks
+    elif g.sparse_topk is not None:
         k = min(g.sparse_topk, min(seq_lens))
         sel = []
         for s in seq_lens:
@@ -319,6 +335,81 @@ def build_moe(ctx: Ctx, seed: int = 0) -> Problem:
     return Problem(ctx, inputs, {"num_experts": e, "topk": topk, "intermediate": i}, ref)
 
 
+# ---------------------------------------------------------------------------
+# Gated DeltaNet (linear attention core, after conv1d; vLLM packed-decode conventions)
+# ---------------------------------------------------------------------------
+
+
+def gdn_gates(a: torch.Tensor, b: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor):
+    """(g, beta) in fp32: g = -exp(A_log) * softplus(a + dt_bias) (log decay), beta = sigmoid(b)."""
+    x = a.float() + dt_bias.float()
+    sp = torch.where(x > 20.0, x, torch.nn.functional.softplus(x))
+    return -torch.exp(A_log.float()) * sp, torch.sigmoid(b.float())
+
+
+def split_mixed_qkv(mixed: torch.Tensor, hk: int, hv: int, dk: int, dv: int):
+    q, k, v = mixed.split([hk * dk, hk * dk, hv * dv], dim=-1)
+    lead = mixed.shape[:-1]
+    return q.reshape(*lead, hk, dk), k.reshape(*lead, hk, dk), v.reshape(*lead, hv, dv)
+
+
+def gdn_recurrence(q, k, v, g, beta, state, scale):
+    """fp32 delta rule over the time dim (dim 0 = time). q,k [T,N,Hk,K], v [T,N,Hv,V],
+    g/beta [T,N,Hv], state [N,Hv,V,K] (updated). Returns o [T,N,Hv,V]."""
+    rep = v.shape[2] // q.shape[2]
+    q = torch.nn.functional.normalize(q.float(), dim=-1).repeat_interleave(rep, dim=2) * scale
+    k = torch.nn.functional.normalize(k.float(), dim=-1).repeat_interleave(rep, dim=2)
+    v = v.float()
+    out = torch.empty(v.shape, dtype=torch.float32, device=v.device)
+    for t in range(v.shape[0]):
+        state.mul_(torch.exp(g[t]).unsqueeze(-1).unsqueeze(-1))
+        kv_mem = torch.einsum("nhvk,nhk->nhv", state, k[t])
+        delta = (v[t] - kv_mem) * beta[t].unsqueeze(-1)
+        state.add_(delta.unsqueeze(-1) * k[t].unsqueeze(-2))
+        out[t] = torch.einsum("nhvk,nhk->nhv", state, q[t])
+    return out
+
+
+def build_gdn(ctx: Ctx, seed: int = 0) -> Problem:
+    la = ctx.model.linear_attn
+    assert la is not None
+    dev, dt = ctx.device, ctx.dtype
+    gen = _gen(seed, dev)
+    hk, hv, dk, dv = la.num_k_heads, la.num_v_heads, la.head_k_dim, la.head_v_dim
+    B = ctx.wl.batch_size
+    L = ctx.wl.input_len if ctx.wl.phase == "prefill" else ctx.wl.q_len
+    T = B * L
+    width = 2 * hk * dk + hv * dv
+    A = torch.rand((hv,), generator=gen, device=dev) * 15.0 + 1.0
+    dt_init = torch.exp(torch.rand((hv,), generator=gen, device=dev)
+                        * (math.log(0.1) - math.log(1e-3)) + math.log(1e-3))
+    inputs = {
+        # Packed by request: token i of request b is row b * L + i.
+        "mixed_qkv": _randn((T, width), gen, dev, dt),
+        "a": _randn((T, hv), gen, dev, dt),
+        "b": _randn((T, hv), gen, dev, dt),
+        "A_log": torch.log(A),
+        "dt_bias": dt_init + torch.log(-torch.expm1(-dt_init)),  # inverse softplus
+        "cu_seqlens": torch.arange(0, T + 1, L, dtype=torch.int32, device=dev),
+    }
+    if ctx.wl.phase == "prefill":
+        inputs["state"] = torch.zeros((B, hv, dv, dk), dtype=torch.float32, device=dev)
+    else:
+        inputs["state"] = _randn((B, hv, dv, dk), gen, dev, torch.float32, 0.05)
+    meta = {"hk": hk, "hv": hv, "dk": dk, "dv": dv, "batch": B, "seq_len": L,
+            "scale": dk**-0.5}
+
+    def ref(p: Problem) -> torch.Tensor:
+        q, k, v = split_mixed_qkv(p.inputs["mixed_qkv"], hk, hv, dk, dv)
+        g, beta = gdn_gates(p.inputs["a"], p.inputs["b"], p.inputs["A_log"], p.inputs["dt_bias"])
+        tm = lambda x: x.reshape(B, L, *x.shape[1:]).transpose(0, 1)  # noqa: E731
+        o = gdn_recurrence(tm(q), tm(k), tm(v), tm(g), tm(beta),
+                           p.inputs["state"].clone(), meta["scale"])
+        return o.transpose(0, 1).reshape(T, hv, dv)
+
+    return Problem(ctx, inputs, meta, ref)
+
+
 BUILDERS: Dict[str, Callable[[Ctx, int], Problem]] = {
     "attn_decode": build_attention,
     "attn_prefill": build_attention,
@@ -328,6 +419,7 @@ BUILDERS: Dict[str, Callable[[Ctx, int], Problem]] = {
     "gemm_o": build_gemm_o,
     "mlp": build_mlp,
     "moe": build_moe,
+    "gdn": build_gdn,
 }
 
 

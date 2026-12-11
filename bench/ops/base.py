@@ -54,6 +54,7 @@ class AttnGeom:
     sink: bool = False
     softcap: Optional[float] = None
     sparse_topk: Optional[int] = None
+    sparse_block: Optional[int] = None  # QSA compress ratio (block-structured selection)
 
     @property
     def group(self) -> int:
@@ -79,6 +80,7 @@ def attn_geom(model: ModelSpec, variant: AttnVariant, phase: str) -> AttnGeom:
         sink=variant.sink,
         softcap=variant.softcap,
         sparse_topk=variant.sparse_topk if phase == "decode" else None,
+        sparse_block=variant.sparse_block if phase == "decode" else None,
     )
     if model.is_mla:
         if phase == "prefill" and model.v_head_dim:
@@ -159,6 +161,8 @@ class Runner:
     meta: Dict[str, Any] = field(default_factory=dict)
     # Optional: map raw output to the reference layout for correctness checks.
     to_ref_layout: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
+    # Optional: restore mutable state (e.g. an in-place recurrent state) before a checked run.
+    reset: Optional[Callable[[], None]] = None
 
 
 class OpAdapter:

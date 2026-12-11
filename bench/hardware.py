@@ -18,6 +18,7 @@ _LIBS = (
     "flash_mla",
     "sglang",
     "sgl_kernel",
+    "vllm",
     "cupti",
 )
 

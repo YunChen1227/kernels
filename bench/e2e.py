@@ -1,4 +1,5 @@
-"""End-to-end eager vs CUDA graph comparison through sglang's one-batch benchmark.
+"""End-to-end eager vs CUDA graph comparison through sglang's one-batch benchmark,
+or vLLM's offline engine (``engine: vllm``, driver in ``bench/e2e_vllm.py``).
 
 For every (model, attention backend, TP) the benchmark runs twice -- once with
 ``--disable-cuda-graph`` (eager) and once with CUDA graphs -- over the
@@ -54,6 +55,7 @@ def add_args(p: argparse.ArgumentParser) -> None:
                    help="load checkpoint weights (default: --load-format dummy)")
     p.add_argument("--nsys", action="store_true", help="wrap each run in nsys profile")
     p.add_argument("--torch-profile", action="store_true", help="pass --profile to sglang")
+    p.add_argument("--engine", choices=["sglang", "vllm"], help="default engine (config: e2e.engine)")
     p.add_argument("--extra", default="", help="extra args appended to every sglang command")
     p.add_argument("--out", help="trace JSONL (default traces/<gpu>_e2e_<time>.jsonl)")
     p.add_argument("--out-dir", default="reports/e2e", help="logs / raw results / profiles")
@@ -101,6 +103,8 @@ def _jobs(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], Dict[str, Any
         "dummy": not args.real_weights and c.get("dummy_weights", True),
         "extra": shlex.split(args.extra) + [str(x) for x in c.get("extra_args", []) or []],
         "dtype": c.get("dtype", "bfloat16"),
+        "engine": args.engine or c.get("engine", "sglang"),
+        "iters": int(c.get("iters", 3)),
     }
     models: List[Dict[str, Any]] = []
     if args.model_path or args.model:
@@ -115,7 +119,8 @@ def _jobs(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], Dict[str, Any
             "name": name,
             "model_path": path,
             "tp": args.tp or 1,
-            "attention_backends": _strs(args.attention_backend) or ["flashinfer"],
+            "attention_backends": _strs(args.attention_backend) or [
+                "auto" if common["engine"] == "vllm" else "flashinfer"],
             "extra_args": [],
         })
     else:
@@ -131,8 +136,35 @@ def _jobs(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], Dict[str, Any
     return models, common
 
 
+def _engine(m: Dict[str, Any], common: Dict[str, Any]) -> str:
+    return m.get("engine") or common["engine"]
+
+
+def _vllm_command(m: Dict[str, Any], backend: str, mode: str, common: Dict[str, Any],
+                  result_file: Path, run_name: str) -> List[str]:
+    cmd = [
+        sys.executable, "-m", "bench.e2e_vllm",
+        "--model-path", str(m["model_path"]),
+        "--tp-size", str(m.get("tp", 1)),
+        "--mode", mode,
+        "--attention-backend", backend,
+        "--batch-size", *map(str, common["batch_sizes"]),
+        "--input-len", *map(str, common["input_lens"]),
+        "--output-len", *map(str, common["output_lens"]),
+        "--result-filename", str(result_file),
+        "--run-name", run_name,
+        "--iters", str(m.get("iters", common["iters"])),
+        "--engine-args", json.dumps(m.get("engine_args", {}) or {}),
+    ]
+    if common["dummy"]:
+        cmd += ["--load-format", "dummy"]
+    return cmd
+
+
 def _command(module: str, m: Dict[str, Any], backend: str, mode: str, common: Dict[str, Any],
              result_file: Path, run_name: str) -> List[str]:
+    if _engine(m, common) == "vllm":
+        return _vllm_command(m, backend, mode, common, result_file, run_name)
     cmd = [
         sys.executable, "-m", module,
         "--model-path", str(m["model_path"]),
@@ -206,7 +238,8 @@ def main(args: argparse.Namespace) -> int:
     work = Path(args.out_dir) / gpu / stamp
     if not args.dry_run:
         work.mkdir(parents=True, exist_ok=True)
-    if module is None and not args.dry_run:
+    needs_sglang = any(_engine(m, common) == "sglang" for m in models)
+    if needs_sglang and module is None and not args.dry_run:
         print("sglang is not installed (looked for " + ", ".join(_MODULES) + ")", file=sys.stderr)
         return 2
     module = module or _MODULES[0]
@@ -215,7 +248,8 @@ def main(args: argparse.Namespace) -> int:
         print("warning: nsys not found, running without it", file=sys.stderr)
     rc = 0
     for m in models:
-        for backend in m.get("attention_backends", ["flashinfer"]):
+        default_backend = "auto" if _engine(m, common) == "vllm" else "flashinfer"
+        for backend in m.get("attention_backends", [default_backend]):
             per_mode: Dict[str, Dict[Tuple[int, int, int], Dict[str, Any]]] = {}
             info: Dict[str, Dict[str, Any]] = {}
             for mode in common["modes"]:
@@ -274,7 +308,8 @@ def main(args: argparse.Namespace) -> int:
                               variant=f"tp{m.get('tp', 1)}", backend=backend, mode=mode,
                               workload=wl, status=inf.get("status", Status.RUNTIME_ERROR),
                               hardware=hw, libs=libs, artifacts=inf.get("artifacts", {}),
-                              meta={"cmd": inf.get("cmd", ""), "model_path": str(m["model_path"])},
+                              meta={"cmd": inf.get("cmd", ""), "model_path": str(m["model_path"]),
+                                    "engine": _engine(m, common)},
                               message=inf.get("message", ""))
                     if r is None:
                         if t.status == Status.PASSED:

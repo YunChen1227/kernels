@@ -18,7 +18,8 @@ from bench.models.base import AttnVariant, ModelSpec
 from bench.schema import WorkloadRecord
 
 ATTN_OPS = ("attn_decode", "attn_prefill")
-TOKEN_OPS = ("rmsnorm", "rope", "gemm_qkv", "gemm_o", "mlp", "moe")
+# Ops whose decode cost depends only on the token count (gdn: the recurrent state is fixed-size).
+TOKEN_OPS = ("rmsnorm", "rope", "gemm_qkv", "gemm_o", "mlp", "moe", "gdn")
 BLOCK_OP = "decoder_layer"
 
 
@@ -217,6 +218,11 @@ def estimate_bytes(
         return (3 * h * i + t * (h + 3 * i)) * e + t * h * 4
     if op == "moe":
         return layer_weight_bytes(model, e, moe_expert_cap, ffn_only=True) + t * h * 16
+    if op == "gdn" and model.linear_attn:
+        la = model.linear_attn
+        state = wl.batch_size * la.num_v_heads * la.head_v_dim * la.head_k_dim * 4
+        qkv = t * (2 * la.num_k_heads * la.head_k_dim + la.num_v_heads * la.head_v_dim)
+        return 4 * state + qkv * 4 * 6
     return 0
 
 

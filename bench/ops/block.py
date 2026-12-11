@@ -41,6 +41,7 @@ SUB_IMPLS: Dict[str, Dict[str, Callable]] = {
         "sglang_triton": dense.moe_sglang_triton,
         "flashinfer_cutlass": None,  # needs swapped weights; wired below
         "torch": dense.moe_torch_loop,
+        "vllm_triton": dense.moe_vllm_triton,
         # Never auto-picked (after "torch"); select with --block-impl moe=flashinfer_mxfp4.
         "flashinfer_mxfp4": None,
         "flashinfer_mxfp4_w4a8": None,
@@ -48,7 +49,7 @@ SUB_IMPLS: Dict[str, Dict[str, Callable]] = {
 }
 
 _REQUIRES = {"flashinfer": "flashinfer", "sgl_kernel": "sgl_kernel", "sglang_triton": "triton",
-             "flashinfer_cutlass": "flashinfer"}
+             "flashinfer_cutlass": "flashinfer", "vllm_triton": "vllm"}
 _MXFP4_PRECISION = {"flashinfer_mxfp4": "bf16", "flashinfer_mxfp4_w4a8": "fp8"}
 
 
@@ -164,7 +165,7 @@ def build_block(
                 return base(x, w["w13"], w["w2"], ids, wts, router_logits=logits)
 
         if m.moe.num_shared_experts:
-            si = i * m.moe.num_shared_experts
+            si = (m.moe.shared_intermediate_size or i) * m.moe.num_shared_experts
             w["sh13"] = _w((2 * si, h), gen, dev, dt, h)
             w["sh2"] = _w((h, si), gen, dev, dt, si)
     else:

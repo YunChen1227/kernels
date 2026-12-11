@@ -145,6 +145,21 @@ def moe_sglang_triton(x, w13, w2, topk_ids, topk_weights, **kw):
     return fn(x, w13, w2, topk_ids, topk_weights, **kw)
 
 
+def moe_vllm_triton(x, w13, w2, topk_ids, topk_weights, **_):
+    """vLLM's Triton fused_experts (unquantized); w13 is [E, (gate; up), H] like the bench."""
+    from vllm.model_executor.layers.fused_moe import fused_experts
+
+    return fused_experts(x, w13, w2, topk_weights, topk_ids)
+
+
+def _vllm_moe_check(ctx: Ctx) -> Optional[str]:
+    try:
+        from vllm.model_executor.layers.fused_moe import fused_experts  # noqa: F401
+    except Exception as e:
+        return f"vllm fused_experts not importable: {type(e).__name__}: {e}"[:200]
+    return None
+
+
 def moe_flashinfer_cutlass(x, w31, w2, topk_ids, topk_weights, **_):
     from flashinfer.fused_moe import cutlass_fused_moe
 
@@ -307,6 +322,8 @@ _make("moe", "torch", lambda p: lambda: moe_torch_loop(**_moe_inputs(p)), needs_
       dtypes=ALL_DT, graph_safe=False, graph_reason="data-dependent expert loop")
 _make("moe", "sglang_triton", lambda p: lambda: moe_sglang_triton(**_moe_inputs(p)),
       requires=("triton",), check=_sglang_moe_check)
+_make("moe", "vllm_triton", lambda p: lambda: moe_vllm_triton(**_moe_inputs(p)),
+      requires=("vllm", "triton"), check=_vllm_moe_check)
 
 
 def _cutlass_fn(p: Problem) -> Callable:

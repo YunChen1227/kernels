@@ -70,6 +70,25 @@ python -m bench run --model gpt-oss-120b --op moe --backend torch_ref,flashinfer
 python -m bench e2e --config bench/configs/h20_mxfp4_moe.yaml
 ```
 
+## Qwen4 (hybrid GDN + QSA) and vLLM
+
+`qwen4-35b-a3b` has 30 Gated DeltaNet layers (op `gdn`: `vllm_fla`, `flashinfer`, `torch_ref`;
+decode is the packed recurrent step on an fp32 `[B, Hv, V, K]` state, prefill is the chunked kernel
+from a zero state) and 10 QSA full-attention layers. QSA decode selects
+`min(2048 / 4, kv / 4)` blocks of 4 tokens plus the tail; every sparse backend, including vLLM's
+Triton `qsa_sparse_paged_attention` (`vllm_qsa`), sees the same selection. Prefill is dense.
+Hyper-connections, n-gram / PLE embeddings, MTP and the attention output gate are not modelled at op
+level; they only show up in e2e. `tiny-qwen4` is a CPU-sized copy for smoke tests.
+
+`e2e.engine: vllm` (or per model `engine: vllm`) runs `bench/e2e_vllm.py`, an offline `vllm.LLM`
+one-batch driver: eager = `enforce_eager=True`, cudagraph = vLLM default (compile + graphs).
+`engine_args` go straight to `LLM(...)`. sglang is not required for vLLM jobs.
+
+```bash
+python -m bench run --config bench/configs/h20_qwen4.yaml
+python -m bench e2e --config bench/configs/h20_qwen4.yaml
+```
+
 ## Workload dimensions
 
 Yes, batch size, input length and output length are all dimensions, but each op only sees the ones

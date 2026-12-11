@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from bench.models.base import (
     AttnVariant,
+    LinearAttnSpec,
     ModelRegistry,
     ModelSpec,
     MoESpec,
@@ -47,6 +48,30 @@ REGISTRY.add(
         vocab_size=151936,
     )
 )
+# Qwen4-35B-A3B (HF text_config): 40 layers = 30 Gated DeltaNet + 10 QSA full attention
+# (every 4th). QSA decode reads indexer_budget / compress_ratio = 512 blocks x 4 tokens plus
+# the open block's tail (2051 columns). The sigmoid output gate, hyper-connections (hc_count 4),
+# n-gram embedding / PLE and MTP are not modelled at op level; e2e runs the real model in vLLM.
+REGISTRY.add(
+    ModelSpec(
+        name="qwen4-35b-a3b",
+        family="qwen",
+        hf_id="Qwen/Qwen4-35B-A3B",
+        hidden_size=2048,
+        num_layers=40,
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        rotary_dim=64,
+        qk_norm=True,
+        moe=MoESpec(num_experts=256, topk=8, intermediate_size=512, num_shared_experts=1,
+                    shared_intermediate_size=512),
+        linear_attn=LinearAttnSpec(num_layers=30, num_k_heads=16, num_v_heads=32,
+                                   head_k_dim=128, head_v_dim=128, conv_kernel=4),
+        variants=(AttnVariant("qsa_sparse", 10, sparse_topk=2051, sparse_block=4),),
+        vocab_size=248320,
+    )
+)
 # Qwen3.8-Flash-Next QSA (shapes from demo/shapes.py): sparse decode over the
 # indexer budget (2048 selected tokens + tail of the incomplete block).
 REGISTRY.add(
@@ -60,7 +85,7 @@ REGISTRY.add(
         head_dim=256,
         qk_norm=True,
         intermediate_size=9216,
-        variants=(AttnVariant("qsa_sparse", 48, sparse_topk=2051),),
+        variants=(AttnVariant("qsa_sparse", 48, sparse_topk=2051, sparse_block=4),),
         notes="attention dims from demo/shapes.py; num_layers and intermediate_size "
         "are placeholders. Indexer/topk/compress stages live in demo/qsa_attention_demo.py",
     )
@@ -273,9 +298,28 @@ REGISTRY.add(
     )
 )
 
+REGISTRY.add(
+    ModelSpec(
+        name="tiny-qwen4",
+        family="test",
+        hidden_size=256,
+        num_layers=4,
+        num_q_heads=4,
+        num_kv_heads=2,
+        head_dim=64,
+        rotary_dim=16,
+        moe=MoESpec(num_experts=8, topk=2, intermediate_size=64, num_shared_experts=1,
+                    shared_intermediate_size=64),
+        linear_attn=LinearAttnSpec(num_layers=3, num_k_heads=2, num_v_heads=4,
+                                   head_k_dim=32, head_v_dim=32),
+        variants=(AttnVariant("qsa_sparse", 1, sparse_topk=19, sparse_block=4),),
+    )
+)
+
 __all__ = [
     "REGISTRY",
     "AttnVariant",
+    "LinearAttnSpec",
     "ModelSpec",
     "MoESpec",
     "from_hf_config",

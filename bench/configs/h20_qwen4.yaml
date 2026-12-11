@@ -1,0 +1,54 @@
+# Qwen4-35B-A3B on H20 / H20-3e (sm_90), vLLM container (no sglang needed).
+#   40 layers = 30 Gated DeltaNet (op `gdn`) + 10 QSA full attention (attn_decode variant qsa_sparse:
+#   512 blocks x 4 tokens + tail; prefill runs dense), MoE 256 experts top-8 x 512 + shared 512.
+#   python3 -m bench run --config bench/configs/h20_qwen4.yaml       # op level  -> traces/*.summary.json
+#   python3 -m bench e2e --config bench/configs/h20_qwen4.yaml       # vLLM e2e  -> traces/*.summary.json
+#   python3 -m bench summarize traces/ --out traces/qwen4_h20.json   # one JSON for everything
+#
+# What runs on sm_90 (and what vLLM itself picks for this model):
+#   gdn          vllm_fla (vLLM default), flashinfer, torch_ref
+#   attn_decode  vllm_qsa (vLLM default on sm_90; FlashInfer QSA is sm_100-only), flashinfer, fa3,
+#                triton, sdpa, torch_ref -- all on the same block-structured selection
+#   attn_prefill flashinfer, fa3, triton, sdpa (dense causal; vLLM's QSA prefill is not modelled)
+#   moe          vllm_triton (vLLM unquantized default), flashinfer_cutlass, flashinfer_mxfp4(_w4a8)
+run:
+  models: [qwen4-35b-a3b]
+  ops: [attn_decode, attn_prefill, gdn, moe, rmsnorm, rope, gemm_qkv, gemm_o, decoder_layer]
+  modes: [eager, cudagraph]
+  grid: full
+  grid_overrides:
+    batch_sizes: [1, 4, 16, 64, 256]
+    input_lens: [1024, 4096, 16384, 65536]
+    output_lens: [1024]
+    decode_kv_points: end
+    max_prefill_tokens: 65536
+  block_layers: 1
+  # decoder_layer = one QSA full-attention layer (norm, qkv, rope, attn, o, norm, MoE + shared expert).
+  block_impl: {rmsnorm: flashinfer, rope: flashinfer, act: flashinfer, moe: vllm_triton}
+  timing: {warmup: 10, iters: 50, trials: 3}
+  tag: h20_qwen4
+
+# Real model through vLLM's offline engine (bench/e2e_vllm.py): eager (--enforce-eager) vs
+# CUDA graph + torch.compile. Dummy weights: valid timings, meaningless text. model_path may be a
+# local directory if the container has no Hugging Face access (config.json + tokenizer needed).
+e2e:
+  engine: vllm
+  batch_sizes: [1, 8, 32, 128]
+  input_lens: [1024, 8192]
+  output_lens: [256]
+  modes: [eager, cudagraph]
+  dummy_weights: true
+  iters: 3
+  models:
+    - name: qwen4-35b-a3b
+      model_path: Qwen/Qwen4-35B-A3B
+      tp: 1
+      attention_backends: [auto]
+      engine_args: {language_model_only: true, gpu_memory_utilization: 0.85,
+                    max_num_batched_tokens: 16384}
+    - name: qwen4-35b-a3b-fp8
+      model_path: Qwen/Qwen4-35B-A3B-FP8
+      tp: 1
+      attention_backends: [auto]
+      engine_args: {language_model_only: true, gpu_memory_utilization: 0.85,
+                    max_num_batched_tokens: 16384}
