@@ -33,7 +33,13 @@ python -m bench profile --model qwen3-8b --op attn_decode --backend flashinfer \
                         --batch 64 --input-len 2048 --output-len 1024 --mode both --tool both
 python -m bench e2e   --config bench/configs/h100.yaml # sglang eager vs --disable-cuda-graph
 python -m bench report traces/ [--baseline torch_ref | attn_decode=flashinfer]
+python -m bench summarize traces/X.jsonl [more.jsonl ...] [--out all.json]
 ```
+
+`run` and `e2e` also write `traces/<name>.summary.json` when they finish. It has one entry per
+case with every backend's eager / CUDA-graph latency, graph speedup, ratio to the fastest backend,
+TFLOP/s, GB/s and error side by side, plus a `failures` list and deduplicated `skipped` reasons.
+This file is meant to be handed to an agent for analysis.
 
 `run` flags worth knowing: `--set batch_sizes=1,16 input_lens=4096` (grid overrides),
 `--modes eager,cudagraph`, `--variant local,global`, `--moe-expert-cap 64` (fit big MoEs),

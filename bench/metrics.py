@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Dict, Optional
 
 from bench.ops.base import Problem, decode_key_positions
 
@@ -17,7 +17,8 @@ def _causal_pairs(s: int, ql: int, window) -> int:
     return sum(min(p + 1, window) for p in range(first, s))
 
 
-def compute(p: Problem, latency_ms: float) -> Dict[str, float]:
+def compute(p: Problem, latency_ms: float, weight_elem_bytes: Optional[float] = None) -> Dict[str, float]:
+    """``weight_elem_bytes`` overrides the MoE weight width (quantized backends, incl. scales)."""
     if latency_ms <= 0:
         return {}
     op = p.ctx.op
@@ -56,7 +57,7 @@ def compute(p: Problem, latency_ms: float) -> Dict[str, float]:
         i, k = p.meta["intermediate"], p.meta["topk"]
         touched = int(p.inputs["topk_ids"].unique().numel())
         flops = 2.0 * t * k * h * 3 * i
-        nbytes = touched * 3 * h * i * e + t * 2 * h * e
+        nbytes = touched * 3 * h * i * (weight_elem_bytes or e) + t * 2 * h * e
     elif op in ("rmsnorm", "rope"):
         nbytes = 2.0 * sum(v.numel() * v.element_size() for k, v in p.inputs.items() if k in ("x", "k"))
     s = latency_ms * 1e-3

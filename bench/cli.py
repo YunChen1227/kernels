@@ -1,4 +1,4 @@
-"""Command line: ``python -m bench {run,profile,e2e,report,list}``."""
+"""Command line: ``python -m bench {run,profile,e2e,report,summarize,list}``."""
 
 from __future__ import annotations
 
@@ -142,9 +142,12 @@ def run_main(args: argparse.Namespace) -> int:
     )
     counts = run(cfg)
     if not cfg.dry_run:
-        print("summary:", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing ran")
-        print(f"traces: {cfg.out}")
-        print(f"report: python -m bench report {cfg.out}")
+        from bench.summary import write_summary
+
+        print("counts:", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "nothing ran")
+        print(f"traces:  {cfg.out}")
+        print(f"summary: {write_summary([cfg.out])}")
+        print(f"report:  python -m bench report {cfg.out}")
     return 0
 
 
@@ -208,7 +211,7 @@ def list_main(args: argparse.Namespace) -> int:
 
 # -- entry --------------------------------------------------------------------
 def main(argv: Optional[List[str]] = None) -> int:
-    from bench import e2e, profile, report
+    from bench import e2e, profile, report, summary
 
     ap = argparse.ArgumentParser(prog="python -m bench", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -217,6 +220,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     profile.add_target_args(sub.add_parser("_profile-target"))
     e2e.add_args(sub.add_parser("e2e", help="end-to-end sglang bench_one_batch eager vs cudagraph"))
     report.add_args(sub.add_parser("report", help="HTML/Markdown report per hardware"))
+    summary.add_args(sub.add_parser("summarize", help="flat JSON summary of trace files"))
     add_list_args(sub.add_parser("list", help="models / backends / support matrix"))
     args = ap.parse_args(argv)
     if args.cmd == "run":
@@ -229,6 +233,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return e2e.main(args)
     if args.cmd == "report":
         return report.main(args)
+    if args.cmd == "summarize":
+        return summary.main(args)
     return list_main(args)
 
 

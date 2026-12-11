@@ -133,6 +133,7 @@ class Sm90Mxfp4Moe:
             + (" + humming fp8" if precision == "fp8" else ""),
             "act": "fp8_e4m3 (dynamic)" if precision == "fp8" else "bf16",
             "weight": "mxfp4 e2m1 / e8m0 block32",
+            "weight_elem_bytes": 0.5 + 1 / BLOCK,
             "padded_hidden": hp,
             "padded_intermediate": ip,
         }

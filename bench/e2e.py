@@ -298,7 +298,9 @@ def main(args: argparse.Namespace) -> int:
                           f"{'  ' + t.message[:120] if t.message else ''}")
             append_traces(out, traces)
     if not args.dry_run:
-        print(f"traces: {out}\nreport: python -m bench report {out}")
+        from bench.summary import write_summary
+
+        print(f"traces:  {out}\nsummary: {write_summary([out])}\nreport:  python -m bench report {out}")
     return rc
 
 

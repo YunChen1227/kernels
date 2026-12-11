@@ -17,6 +17,7 @@ from bench.ops import Ctx, OpAdapter, Problem, Runner, Tol, adapters_for, attn_g
 from bench.ops import problems as P
 from bench.ops.block import build_block
 from bench.schema import Level, Mode, Status, Trace, append_traces
+from bench.summary import short_workload
 from bench.timing import GraphCaptureError, TimingConfig, capture_graph, gpu_time, host_overhead
 from bench.workloads import BLOCK_OP, Grid, estimate_bytes, expand, fits
 
@@ -84,6 +85,8 @@ class Matrix:
         self.libs = hardware.lib_versions()
         self.sm = hardware.sm()
         self.counts: Dict[str, int] = {}
+        self.skips_seen: set = set()
+        self.last_case = ""
 
     # -- trace helpers --------------------------------------------------------
     def _trace(self, ctx: Ctx, backend: str, mode: str, status: str, **kw) -> Trace:
@@ -111,16 +114,24 @@ class Matrix:
     def emit(self, t: Trace) -> None:
         append_traces(self.cfg.out, [t])
         self.counts[t.status] = self.counts.get(t.status, 0) + 1
-        lat = f"{t.latency.median_ms:9.4f} ms" if t.latency and t.latency.n else " " * 12
-        extra = ""
-        if t.metrics.get("graph_speedup"):
-            extra = f"  graph x{t.metrics['graph_speedup']:.2f}"
-        msg = f"  ({t.message})" if t.message and t.status != Status.PASSED else ""
-        print(
-            f"[{t.status:<19}] {t.model:<22} {t.op:<13} {t.variant:<12} {t.backend:<16} "
-            f"{t.mode:<9} {t.workload.key():<52} {lat}{extra}{msg[:160]}",
-            flush=True,
-        )
+        if t.status == Status.SKIPPED:
+            if (t.backend, t.message) in self.skips_seen:
+                return
+            self.skips_seen.add((t.backend, t.message))
+            print(f"  skip {t.backend}: {t.message[:140]}  (shown once)", flush=True)
+            return
+        variant = f" {t.variant}" if t.variant not in ("-", "") else ""
+        case = f"{t.model} {t.op}{variant} | {short_workload(t.workload)}"
+        if case != self.last_case:
+            print(case, flush=True)
+            self.last_case = case
+        if t.status == Status.PASSED and t.latency and t.latency.n:
+            res = f"{t.latency.median_ms:10.4f} ms"
+            if t.metrics.get("graph_speedup"):
+                res += f"  graph x{t.metrics['graph_speedup']:.2f}"
+        else:
+            res = f"{t.status}: {t.message[:120]}"
+        print(f"    {t.backend:<22} {t.mode:<9} {res}", flush=True)
 
     # -- matrix ---------------------------------------------------------------
     def cases(self) -> Iterator[Tuple[Ctx, List[str]]]:
@@ -237,7 +248,7 @@ class Matrix:
             self._trace(
                 ctx, a.backend, Mode.EAGER, Status.PASSED,
                 correctness=corr, latency=lat, host=host,
-                metrics=metrics.compute(p, lat.median_ms),
+                metrics=metrics.compute(p, lat.median_ms, runner.meta.get("weight_elem_bytes")),
                 meta={"runner": runner.meta},
             )
         )
@@ -293,7 +304,8 @@ class Matrix:
         except Exception as e:
             self._error(ctx, a.backend, mode, e, "timing")
             return
-        m = metrics.compute(p, lat.median_ms) if ctx.op != BLOCK_OP else {}
+        m = (metrics.compute(p, lat.median_ms, runner.meta.get("weight_elem_bytes"))
+             if ctx.op != BLOCK_OP else {})
         if eager_ms and lat.median_ms > 0:
             m["graph_speedup"] = eager_ms / lat.median_ms
         self.emit(
